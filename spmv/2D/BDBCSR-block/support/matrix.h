@@ -182,6 +182,25 @@ void freeCOOMatrix(struct COOMatrix *cooMtx) {
 }
 
 /**
+ * @brief find vertical partition index for a column via binary search
+ */
+static inline uint32_t find_vert_partition(const uint32_t *vert_tile_widths,
+                                           uint32_t vert_partitions,
+                                           uint32_t colind) {
+    uint32_t lo = 0;
+    uint32_t hi = vert_partitions;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (vert_tile_widths[mid + 1] <= colind) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/**
  * @brief convert matrix from COO to BDCSR format 
  * @param matrix in COO format
  * @param horz_partitions, vert_partitions
@@ -264,12 +283,17 @@ struct BDCSRMatrix *coo2bdcsr(struct COOMatrix *cooMtx, int horz_partitions, int
     bdcsrMtx->dcolind = (uint32_t *) malloc((bdcsrMtx->nnz + 2) * sizeof(uint32_t));
     bdcsrMtx->dval = (val_dt *) calloc((bdcsrMtx->nnz + 8),  sizeof(val_dt));
 
+    const uint32_t *vtw = bdcsrMtx->vert_tile_widths;
+    const uint32_t vparts = bdcsrMtx->vert_partitions;
+    const uint32_t row_stride = bdcsrMtx->nrows + 1;
+    p_col = 0;
     for (uint32_t n = 0; n < cooMtx->nnz; n++) {
-        p_row = cooMtx->nnzs[n].rowind; 
-        p_col = 0;
-        while(bdcsrMtx->vert_tile_widths[p_col+1] <= cooMtx->nnzs[n].colind)
-            p_col++;
-        bdcsrMtx->drowptr[p_col * (bdcsrMtx->nrows + 1) + p_row]++;
+        p_row = cooMtx->nnzs[n].rowind;
+        uint32_t col = cooMtx->nnzs[n].colind;
+        if (col < vtw[p_col] || col >= vtw[p_col + 1]) {
+            p_col = find_vert_partition(vtw, vparts, col);
+        }
+        bdcsrMtx->drowptr[p_col * row_stride + p_row]++;
     }
 
     // Normalize local rowptrs within each partition 
@@ -293,14 +317,16 @@ struct BDCSRMatrix *coo2bdcsr(struct COOMatrix *cooMtx, int horz_partitions, int
         total_nnzs += bdcsrMtx->nnzs_per_vert_partition[p];
     }
 
+    p_col = 0;
     for (uint64_t n = 0; n < cooMtx->nnz; n++) {
-        p_row = cooMtx->nnzs[n].rowind; 
-        p_col = 0;
-        while(bdcsrMtx->vert_tile_widths[p_col+1] <= cooMtx->nnzs[n].colind)
-            p_col++;
-        local_col = cooMtx->nnzs[n].colind - (bdcsrMtx->vert_tile_widths[p_col]); 
-        bdcsrMtx->dcolind[global_nnzs[p_col] + local_nnzs[p_col]] = local_col; 
-        bdcsrMtx->dval[global_nnzs[p_col] + local_nnzs[p_col]] = cooMtx->nnzs[n].val;
+        uint32_t col = cooMtx->nnzs[n].colind;
+        if (col < vtw[p_col] || col >= vtw[p_col + 1]) {
+            p_col = find_vert_partition(vtw, vparts, col);
+        }
+        local_col = col - vtw[p_col];
+        uint64_t dst = global_nnzs[p_col] + local_nnzs[p_col];
+        bdcsrMtx->dcolind[dst] = local_col;
+        bdcsrMtx->dval[dst] = cooMtx->nnzs[n].val;
         local_nnzs[p_col]++;
     }
 
@@ -366,75 +392,73 @@ struct BDBCSRMatrix *bdcsr2bdbcsr(struct BDCSRMatrix *bdcsrMtx, uint32_t row_blo
     val_dt *bAx;
 
     //tmp variables
-    uint32_t *block_count;
+    uint32_t *block_stamp;
+    uint64_t *block_slot;
     uint32_t *bAp_next;
     uint64_t I, J;
-    uint64_t i, j, k, j0, di;
-    val_dt a_ij;
+    uint64_t i, j, k, di;
+
+    const bool col_pow2 = (col_block_size > 0) && ((col_block_size & (col_block_size - 1)) == 0);
+    uint32_t col_shift = 0;
+    if (col_pow2) {
+        uint32_t tmp_cbs = col_block_size;
+        while (tmp_cbs > 1) {
+            tmp_cbs >>= 1;
+            col_shift++;
+        }
+    }
+    const uint64_t col_mask = (uint64_t)col_block_size - 1;
+    const uint64_t block_elems = (uint64_t)row_block_size * col_block_size;
 
     bAp = (uint32_t *) malloc(bdbcsrMtx->npartitions * (num_block_rows+2) * sizeof(uint32_t));
     bAp_next = (uint32_t *) malloc(bdbcsrMtx->npartitions * (num_block_rows+2) * sizeof(uint32_t));
-    block_count = (uint32_t *) malloc((num_block_cols) * sizeof(uint32_t));
-    memset(block_count, 0, num_block_cols * sizeof(uint32_t));
+    block_stamp = (uint32_t *) calloc(num_block_cols, sizeof(uint32_t));
     bdbcsrMtx->blocks_per_vert_partition = (uint32_t *) calloc(bdbcsrMtx->vert_partitions, sizeof(uint32_t));
 
     //Phase I: Count the exact number of new blocks to create.
     uint64_t total_nnzs = 0;
     uint64_t total_blocks = 0;
+    uint32_t stamp = 1;
     for (uint32_t c = 0; c < bdbcsrMtx->vert_partitions; c++) {
 
         uint32_t num_blocks = 0;
         uint32_t partition = c;
         uint32_t ptr_offset_bdcsr = c * (bdcsrMtx->nrows + 1);
         uint32_t ptr_offset = c * (num_block_rows + 1);
+        const uint32_t *drowptr_part = bdcsrMtx->drowptr + ptr_offset_bdcsr;
+        const uint32_t *dcolind_part = bdcsrMtx->dcolind + total_nnzs;
 
-        bAp[ptr_offset] = 0; 
-        if(num_rows_left == 0) {    
-            for(I=0; I<num_block_rows; I++) {    
-                for(i=I * row_block_size; i < (I+1) * row_block_size; i++) {    
-                    for(k = bdcsrMtx->drowptr[ptr_offset_bdcsr + i]; k < bdcsrMtx->drowptr[ptr_offset_bdcsr+i+1]; k++) {    
-                        j = bdcsrMtx->dcolind[total_nnzs + k];
-                        J = j/col_block_size;
-                        if(block_count[J] == 0) {    
-                            num_blocks++;
-                            block_count[J]++;
-                        }
-                    }
-                }
-                bAp[ptr_offset + I+1] = num_blocks;
-                for(i = 0; i < num_block_cols; i++)
-                    block_count[i] = 0;
+        bAp[ptr_offset] = 0;
+        for (I = 0; I < num_block_rows; I++) {
+            if (stamp == 0xFFFFFFFFU) {
+                memset(block_stamp, 0, num_block_cols * sizeof(uint32_t));
+                stamp = 1;
             }
-
-        } else {
-            for(I=0; I<num_block_rows-1; I++) {
-                for(i=I * row_block_size; i < (I+1) * row_block_size; i++) {
-                    for(k = bdcsrMtx->drowptr[ptr_offset_bdcsr + i]; k < bdcsrMtx->drowptr[ptr_offset_bdcsr + i+1]; k++) {
-                        j = bdcsrMtx->dcolind[total_nnzs + k];
-                        J = j/col_block_size;
-                        if(block_count[J] == 0) {
-                            num_blocks++;
-                            block_count[J]++;
-                        }
-                    }
-                }
-                bAp[ptr_offset + I+1] = num_blocks;
-                for(i = 0; i < num_block_cols; i++)
-                    block_count[i] = 0;
-            }
-            for(i = (num_block_rows-1) * row_block_size; i < ((num_block_rows-1) * row_block_size + num_rows_left); i++) {
-                for (k = bdcsrMtx->drowptr[ptr_offset_bdcsr + i]; k < bdcsrMtx->drowptr[ptr_offset_bdcsr + i+1]; k++) {
-                    j = bdcsrMtx->dcolind[total_nnzs + k];
-                    J = j/col_block_size;
-                    if (block_count[J] == 0) {
+            uint64_t row_start = I * row_block_size;
+            uint64_t row_end = (num_rows_left != 0 && I == num_block_rows - 1)
+                ? (row_start + num_rows_left)
+                : (row_start + row_block_size);
+            uint64_t k_start = drowptr_part[row_start];
+            uint64_t k_end = drowptr_part[row_end];
+            if (col_pow2) {
+                for (k = k_start; k < k_end; k++) {
+                    J = dcolind_part[k] >> col_shift;
+                    if (block_stamp[J] != stamp) {
+                        block_stamp[J] = stamp;
                         num_blocks++;
-                        block_count[J]++;
+                    }
+                }
+            } else {
+                for (k = k_start; k < k_end; k++) {
+                    J = dcolind_part[k] / col_block_size;
+                    if (block_stamp[J] != stamp) {
+                        block_stamp[J] = stamp;
+                        num_blocks++;
                     }
                 }
             }
-            bAp[ptr_offset + num_block_rows] = num_blocks;
-            for(i = 0; i < num_block_cols; i++)
-                block_count[i] = 0;
+            bAp[ptr_offset + I + 1] = num_blocks;
+            stamp++;
         }
 
         total_nnzs += bdcsrMtx->nnzs_per_vert_partition[partition];
@@ -446,11 +470,12 @@ struct BDBCSRMatrix *bdcsr2bdbcsr(struct BDCSRMatrix *bdcsrMtx, uint32_t row_blo
     bdbcsrMtx->nblocks = total_blocks;
     bAj = (uint32_t *) malloc((total_blocks + 1) * sizeof(uint32_t));
     bAx = (val_dt *) calloc(((total_blocks + 1) * row_block_size * col_block_size), sizeof(val_dt));
-    val_dt *blocks = (val_dt *) malloc((row_block_size * col_block_size * num_block_cols) * sizeof(val_dt));
-    memset(blocks, 0, row_block_size * col_block_size * num_block_cols * sizeof(val_dt));
+    block_slot = (uint64_t *) malloc(num_block_cols * sizeof(uint64_t));
     bdbcsrMtx->nnz_per_block = (uint32_t *) calloc(total_blocks, sizeof(uint32_t));
     memcpy(bAp_next, bAp, bdbcsrMtx->npartitions * (num_block_rows+2) * sizeof(uint32_t));
 
+    memset(block_stamp, 0, num_block_cols * sizeof(uint32_t));
+    stamp = 1;
     total_nnzs = 0;
     total_blocks = 0;
     for (uint32_t c = 0; c < bdcsrMtx->vert_partitions; c++) {
@@ -458,101 +483,62 @@ struct BDBCSRMatrix *bdcsr2bdbcsr(struct BDCSRMatrix *bdcsrMtx, uint32_t row_blo
         uint32_t partition = c;
         uint32_t ptr_offset_bdcsr = c * (bdcsrMtx->nrows + 1);
         uint32_t ptr_offset = c * (num_block_rows + 1);
+        const uint32_t *drowptr_part = bdcsrMtx->drowptr + ptr_offset_bdcsr;
+        const uint32_t *dcolind_part = bdcsrMtx->dcolind + total_nnzs;
+        const val_dt *dval_part = bdcsrMtx->dval + total_nnzs;
 
+        //Phase II: Populate blocks directly in first-encounter order.
+        for (I = 0; I < num_block_rows; I++) {
+            if (stamp == 0xFFFFFFFFU) {
+                memset(block_stamp, 0, num_block_cols * sizeof(uint32_t));
+                stamp = 1;
+            }
+            uint64_t rows_in_block = (num_rows_left != 0 && I == num_block_rows - 1)
+                ? num_rows_left
+                : row_block_size;
+            uint64_t next_slot = bAp_next[ptr_offset + I];
+            uint64_t row_base = I * row_block_size;
 
-        //Phase II: Copy all blocks.
-        if(num_rows_left == 0) {
-            for(I=0; I < num_block_rows; I++) {
-                for(i = I * row_block_size, di=0; di<row_block_size; di++, i++) {
-                    for(k = bdcsrMtx->drowptr[ptr_offset_bdcsr + i]; k < bdcsrMtx->drowptr[ptr_offset_bdcsr + i+1]; k++) {
-                        j = bdcsrMtx->dcolind[total_nnzs + k];
-                        J = j / col_block_size;
-                        j0 = J * col_block_size;
-                        a_ij = bdcsrMtx->dval[total_nnzs + k];
-                        blocks[J * row_block_size * col_block_size + di * col_block_size + j - j0] = a_ij;
-                        block_count[J]++;
-                    }
-                }
-                for(i = I*row_block_size, di=0; di<row_block_size; di++, i++) {
-                    for(k = bdcsrMtx->drowptr[ptr_offset_bdcsr + i]; k < bdcsrMtx->drowptr[ptr_offset_bdcsr + i+1]; k++) {
-                        j = bdcsrMtx->dcolind[total_nnzs + k];
-                        J = j / col_block_size;
-                        j0 = J * col_block_size; 
-
-                        if(block_count[J] > 0) {
-                            uint64_t k_next = bAp_next[ptr_offset + I]; 
-                            bAj[total_blocks + k_next] = J; 
-                            memcpy(bAx + total_blocks * row_block_size * col_block_size + k_next * row_block_size * col_block_size, blocks + J * row_block_size * col_block_size, row_block_size * col_block_size * sizeof(val_dt));
-                            bAp_next[ptr_offset + I]++;
-                            assert(bAp_next[ptr_offset + I] <= bAp[ptr_offset + I+1]);
-                            block_count[J] = 0;
-                            memset(blocks + J * col_block_size * row_block_size, 0, row_block_size * col_block_size * sizeof(val_dt));
+            for (i = row_base, di = 0; di < rows_in_block; di++, i++) {
+                uint64_t k_start = drowptr_part[i];
+                uint64_t k_end = drowptr_part[i + 1];
+                uint64_t di_off = di * col_block_size;
+                if (col_pow2) {
+                    for (k = k_start; k < k_end; k++) {
+                        j = dcolind_part[k];
+                        J = j >> col_shift;
+                        uint64_t slot;
+                        if (block_stamp[J] != stamp) {
+                            block_stamp[J] = stamp;
+                            slot = next_slot++;
+                            assert(next_slot <= bAp[ptr_offset + I + 1]);
+                            bAj[total_blocks + slot] = (uint32_t)J;
+                            block_slot[J] = slot;
+                        } else {
+                            slot = block_slot[J];
                         }
+                        bAx[(total_blocks + slot) * block_elems + di_off + (j & col_mask)] = dval_part[k];
                     }
-                }
-            }
-        } else {
-            for(I = 0; I < num_block_rows-1; I++) {
-                for(i = I*row_block_size, di=0; di<row_block_size; di++, i++) {
-                    for(k = bdcsrMtx->drowptr[ptr_offset_bdcsr + i]; k<bdcsrMtx->drowptr[ptr_offset_bdcsr + i+1]; k++) {
-                        j = bdcsrMtx->dcolind[total_nnzs + k];
+                } else {
+                    for (k = k_start; k < k_end; k++) {
+                        j = dcolind_part[k];
                         J = j / col_block_size;
-                        j0 = J * col_block_size;
-                        a_ij = bdcsrMtx->dval[total_nnzs + k];
-                        blocks[J * row_block_size * col_block_size + di * col_block_size + j - j0] = a_ij;
-                        block_count[J]++;
-                    }
-                }
-
-                for(i = I*row_block_size, di=0; di < row_block_size; di++, i++) {
-                    for(k = bdcsrMtx->drowptr[ptr_offset_bdcsr + i]; k < bdcsrMtx->drowptr[ptr_offset_bdcsr+i+1]; k++) {
-                        j = bdcsrMtx->dcolind[total_nnzs + k];
-                        J = j / col_block_size;
-                        j0 = J * col_block_size;
-
-                        if (block_count[J] > 0) {
-                            uint64_t k_next = bAp_next[ptr_offset + I];
-                            bAj[total_blocks + k_next] = J;
-                            memcpy(bAx + total_blocks * row_block_size * col_block_size + k_next * row_block_size * col_block_size, blocks + J * row_block_size * col_block_size, row_block_size * col_block_size * sizeof(val_dt));
-                            bAp_next[ptr_offset + I]++;
-                            assert(bAp_next[ptr_offset + I] <= bAp[ptr_offset + I+1]);
-                            block_count[J] = 0;
-                            memset(blocks + J * col_block_size * row_block_size, 0, row_block_size * col_block_size * sizeof(val_dt));
+                        uint64_t slot;
+                        if (block_stamp[J] != stamp) {
+                            block_stamp[J] = stamp;
+                            slot = next_slot++;
+                            assert(next_slot <= bAp[ptr_offset + I + 1]);
+                            bAj[total_blocks + slot] = (uint32_t)J;
+                            block_slot[J] = slot;
+                        } else {
+                            slot = block_slot[J];
                         }
-                    }
-                }
-
-            }
-
-            for(i = (num_block_rows-1)*row_block_size, di=0; di < num_rows_left; di++, i++) {
-                for(k = bdcsrMtx->drowptr[ptr_offset_bdcsr + i]; k < bdcsrMtx->drowptr[ptr_offset_bdcsr + i+1]; k++) {
-                    j = bdcsrMtx->dcolind[total_nnzs + k];
-                    J = j / col_block_size;
-                    j0 = J * col_block_size;
-                    a_ij = bdcsrMtx->dval[total_nnzs + k];
-                    blocks[J * row_block_size * col_block_size + di * col_block_size + j - j0] = a_ij;
-                    block_count[J]++;
-                }
-            }
-
-            for(i = (num_block_rows-1)*row_block_size, di=0; di<num_rows_left; di++, i++) {
-                for(k = bdcsrMtx->drowptr[ptr_offset_bdcsr + i]; k<bdcsrMtx->drowptr[ptr_offset_bdcsr + i+1]; k++) {
-                    j = bdcsrMtx->dcolind[total_nnzs + k];
-                    J = j / col_block_size;
-                    j0 = J * col_block_size;
-
-                    if(block_count[J] > 0) {
-                        uint64_t k_next = bAp_next[ptr_offset + num_block_rows-1];
-                        bAj[total_blocks + k_next] = J; 
-                        memcpy(bAx + total_blocks * row_block_size * col_block_size + k_next * row_block_size * col_block_size, blocks + J * row_block_size * col_block_size, row_block_size * col_block_size * sizeof(val_dt));
-                        bAp_next[ptr_offset + num_block_rows-1]++;
-                        assert(bAp_next[ptr_offset + num_block_rows-1] <= bAp[ptr_offset + num_block_rows]);
-                        block_count[J] = 0;
-                        memset(blocks + J * col_block_size * row_block_size, 0, row_block_size * col_block_size * sizeof(val_dt));
+                        bAx[(total_blocks + slot) * block_elems + di_off + (j - J * col_block_size)] = dval_part[k];
                     }
                 }
             }
-
+            bAp_next[ptr_offset + I] = (uint32_t)next_slot;
+            stamp++;
         }
 
         total_nnzs += bdcsrMtx->nnzs_per_vert_partition[partition];
@@ -560,8 +546,8 @@ struct BDBCSRMatrix *bdcsr2bdbcsr(struct BDCSRMatrix *bdcsrMtx, uint32_t row_blo
     }
 
 
-    free(block_count);
-    free(blocks);
+    free(block_stamp);
+    free(block_slot);
     free(bAp_next);
 
     bdbcsrMtx->browptr = bAp;
